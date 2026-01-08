@@ -175,74 +175,110 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         }
     }*/
 
-        public void handleVoucherOrder(VoucherOrder voucherOrder) {
-            //1.获取用户
-            Long userId = voucherOrder.getUserId();
-            //2.创建锁对象
-            RLock lock = redissonClient.getLock("lock:order:" + userId);
-            //3.获取锁
-            boolean isLock = lock.tryLock();
-            //4.判断是否获取锁成功
-            if(!isLock) {
-                //失败，返回错误或重试
-               log.error("不允许重复下单");
-               return;
-            }
-            try {
-                //直接调用，不会触发spring aop的事务管理
-                //要通过代理调用，获取代理对象，才会被spring aop拦截
-                proxy.createVoucherOrder(voucherOrder);
-            } catch (IllegalStateException e) {
-                throw new RuntimeException(e);
-            }finally {
-                //释放锁
-                lock.unlock();
-            }
-        }
+        // public void handleVoucherOrder(VoucherOrder voucherOrder) {
+        //     //1.获取用户
+        //     Long userId = voucherOrder.getUserId();
+        //     //2.创建锁对象
+        //     RLock lock = redissonClient.getLock("lock:order:" + userId);
+        //     //3.获取锁
+        //     boolean isLock = lock.tryLock();
+        //     //4.判断是否获取锁成功
+        //     if(!isLock) {
+        //         //失败，返回错误或重试
+        //        log.error("不允许重复下单");
+        //        return;
+        //     }
+        //     try {
+        //         //直接调用，不会触发spring aop的事务管理
+        //         //要通过代理调用，获取代理对象，才会被spring aop拦截
+        //         proxy.createVoucherOrder(voucherOrder);
+        //     } catch (IllegalStateException e) {
+        //         throw new RuntimeException(e);
+        //     }finally {
+        //         //释放锁
+        //         lock.unlock();
+        //     }
+        // }
     private IVoucherOrderService proxy;
     @Override
+    @Transactional
     public Result seckillVoucher(Long voucherId) {
-        //获取用户id
+        // 获取用户
         Long userId = UserHolder.getUser().getId();
-        //获取订单id
+        // 获取订单ID
         long orderId = redisIdWorker.nextId("order");
-        //1.执行lua脚本
+ 
+        // 1.执行lua脚本
         Long result = stringRedisTemplate.execute(
                 SECKILL_SCRIPT,
                 Collections.emptyList(),
-                voucherId.toString(), userId.toString(),String.valueOf(orderId)
-        );
-        //2.判断结果是否为0
-        int r = 0;
-        if (result != null) {
-            r = result.intValue();
+                voucherId.toString(),
+                userId.toString(),
+                String.valueOf(orderId));
+ 
+        // 2.判断结果是否为0
+        int r = result.intValue();
+        if (r != 0) {
+            // 2.1.不为0 ，代表没有购买资格
+            return Result.fail(r == 1 ? "库存不足！" : "不能重复下单！");
         }
-        if(r!=0){
-            //2.1.不为0，代表没有购买资格
-            return Result.fail(r==1?"库存不足":"不能重复下单");
-        }
-//        //3.获取代理对象
-//        proxy = (IVoucherOrderService) AopContext.currentProxy();
-//        //4.返回订单id
-//        return Result.ok(orderId);
-        // 2. 脱离请求线程，发消息给 RabbitMQ
-        VoucherOrder order = new VoucherOrder();
-        order.setId(orderId);
-        order.setUserId(userId);
-        order.setVoucherId(voucherId);
-        // 你可以用 JSON，也可以用序列化
-        // 增加消息发送的异常处理
-        //放入mq
-        String jsonStr = JSONUtil.toJsonStr(order);
-        try {
-            rabbitTemplate.convertAndSend("X","XA",jsonStr );
-        } catch (Exception e) {
-            log.error("发送 RabbitMQ 消息失败，订单ID: {}", orderId, e);
-            throw new RuntimeException("发送消息失败");
-        }
-        // 3. 返回订单号给前端（实际下单异步处理）
+ 
+        // 3. 构建订单对象并发送到Kafka
+        // Topic: voucher-orders
+        VoucherOrder voucherOrder = new VoucherOrder();
+        voucherOrder.setUserId(userId);
+        voucherOrder.setVoucherId(voucherId);
+        voucherOrder.setId(orderId);
+ 
+        kafkaTemplate.send("voucher-orders",  voucherOrder);
+ 
+        // 4.返回订单id
         return Result.ok(orderId);
     }
+
+//     @Override
+//     public Result seckillVoucher(Long voucherId) {
+//         //获取用户id
+//         Long userId = UserHolder.getUser().getId();
+//         //获取订单id
+//         long orderId = redisIdWorker.nextId("order");
+//         //1.执行lua脚本
+//         Long result = stringRedisTemplate.execute(
+//                 SECKILL_SCRIPT,
+//                 Collections.emptyList(),
+//                 voucherId.toString(), userId.toString(),String.valueOf(orderId)
+//         );
+//         //2.判断结果是否为0
+//         int r = 0;
+//         if (result != null) {
+//             r = result.intValue();
+//         }
+//         if(r!=0){
+//             //2.1.不为0，代表没有购买资格
+//             return Result.fail(r==1?"库存不足":"不能重复下单");
+//         }
+// //        //3.获取代理对象
+// //        proxy = (IVoucherOrderService) AopContext.currentProxy();
+// //        //4.返回订单id
+// //        return Result.ok(orderId);
+//         // 2. 脱离请求线程，发消息给 RabbitMQ
+//         VoucherOrder order = new VoucherOrder();
+//         order.setId(orderId);
+//         order.setUserId(userId);
+//         order.setVoucherId(voucherId);
+//         // 你可以用 JSON，也可以用序列化
+//         // 增加消息发送的异常处理
+//         //放入mq
+//         String jsonStr = JSONUtil.toJsonStr(order);
+//         try {
+//             rabbitTemplate.convertAndSend("X","XA",jsonStr );
+//         } catch (Exception e) {
+//             log.error("发送 RabbitMQ 消息失败，订单ID: {}", orderId, e);
+//             throw new RuntimeException("发送消息失败");
+//         }
+//         // 3. 返回订单号给前端（实际下单异步处理）
+//         return Result.ok(orderId);
+//     }
 
 
 //    public Result seckillVoucher(Long voucherId) {
